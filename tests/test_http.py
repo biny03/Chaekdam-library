@@ -114,3 +114,19 @@ def test_catalog_search_with_repeated_category_and_availability(app, monkeypatch
     res = client.post('/api/books/search',json={'q':'대출 가능한 수학책'},headers=headers)
     assert res.status_code == 200 and res.json['items']
     assert all(b['category']=='수학' and b['available_count']>0 for b in res.json['items'])
+
+
+def test_loan_request_blocked_until_overdue_copy_returned(app):
+    staff, reader = app.test_client(), app.test_client()
+    sh = login(staff, 'admin', 'admin123!')
+    rh = login(reader, 'member02', 'member123!')
+    def apply():
+        return reader.post('/api/loan-requests', json={'owned_id':'B002'}, headers=rh)
+    assert apply().json['error']['code'] == 'MEMBER_OVERDUE'
+    assert not reader.get('/api/loan-requests').json['items']
+    assert staff.post('/api/loans/2/return', json={}, headers=sh).status_code == 200
+    assert apply().status_code == 201
+    assert staff.patch('/api/members/2', json={'status':'SUSPENDED'}, headers=sh).status_code == 200
+    assert apply().json['error']['code'] == 'MEMBER_INACTIVE'
+    rid = reader.get('/api/loan-requests').json['items'][0]['request_id']
+    assert staff.post(f'/api/loan-requests/{rid}/approve', json={}, headers=sh).json['error']['code'] == 'MEMBER_INACTIVE'

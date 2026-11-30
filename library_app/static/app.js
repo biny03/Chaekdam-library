@@ -172,14 +172,21 @@ async function loadDashboard() {
     { title: '상태', render: loanBadge }
   ], items(loanData).slice(0, 6), '진행 중인 대출이 없습니다.');
 }
+async function loanRequestRestriction() {
+  if (admin()) return '';
+  const [session, stats] = await Promise.all([api('/api/session'), api('/api/dashboard')]);
+  if (session.user?.status === 'SUSPENDED') return '이용 정지 · 신청 불가';
+  if (Number(stats.overdue_loans) > 0) return '연체 도서 반납 후 신청 가능';
+  return '';
+}
 let catalogRevision = 0;
 async function loadBooks() {
   const revision = ++catalogRevision;
   loading($('books-table'));
   const query = new URLSearchParams(new FormData($('book-search')));
-  const response = query.get('q').trim()
-    ? await api('/api/books/search', 'POST', Object.fromEntries(query))
-    : await api(`/api/books?${query}`);
+  const [restriction, response] = await Promise.all([loanRequestRestriction(), query.get('q').trim()
+    ? api('/api/books/search', 'POST', Object.fromEntries(query))
+    : api(`/api/books?${query}`)]);
   if (revision !== catalogRevision) return;
   if (response.notice) showToast(response.notice);
   const rows = items(response);
@@ -193,8 +200,14 @@ async function loadBooks() {
     { title: '저자', key: 'author' }, { title: '출판사', key: 'publisher' }, { title: '분류', key: 'category' },
     { title: '정상 소장', render: (r) => `${r.normal_count ?? 0}권` },
     { title: '대출 가능', render: (r) => badge(Number(r.available_count) > 0 ? 'NORMAL' : 'DISCARDED', `${r.available_count ?? 0}권`) },
-    ...(!admin() ? [{ title: '신청', render: r => Number(r.available_count) > 0 ? button('대출 신청', () => showBook(r.book_id)) : '—' }] : [])
+    ...(!admin() ? [{ title: '신청', render: r => restriction || (Number(r.available_count) > 0 ? button('대출 신청', () => showBook(r.book_id)) : '—') }] : [])
   ], rows, '검색 결과가 없습니다.');
+}
+function memberStatus(member) {
+  const count = Number(member.overdue_loans);
+  if (!(count > 0)) return badge(member.status);
+  const overdue = badge('OVERDUE', `연체중 · ${count}권`);
+  return member.status === 'ACTIVE' ? overdue : actions(badge(member.status), overdue);
 }
 async function loadMembers() {
   loading($('members-table'));
@@ -202,7 +215,7 @@ async function loadMembers() {
   $('member-count').textContent = `${rows.length}명`;
   table($('members-table'), [
     { title: '회원번호', key: 'member_id' }, { title: '이름', key: 'name' }, { title: '연락처', key: 'phone' },
-    { title: '가입일', render: (r) => displayDate(r.join_date) }, { title: '상태', render: (r) => badge(r.status) },
+    { title: '가입일', render: (r) => displayDate(r.join_date) }, { title: '상태', render: memberStatus },
     { title: '관리', render: (r) => actions(button('수정', () => memberForm(r)), ...(r.account_id || r.login_id ? [el('span', '계정 연결됨', { className: 'badge neutral' })] : [button('계정 발급', () => accountForm(r))])) }
   ], rows, '등록된 회원이 없습니다.');
 }
@@ -306,7 +319,7 @@ function bookForm(book = {}) {
 async function showBook(id) {
   const content = openDialog('도서 상세'); loading(content);
   try {
-    const book = await api(`/api/books/${id}`);
+    const [book, restriction] = await Promise.all([api(`/api/books/${id}`), loanRequestRestriction()]);
     $('dialog-title').textContent = book.title;
     content.replaceChildren();
     const summary = el('div', null, { className: 'book-summary' });
@@ -321,12 +334,12 @@ async function showBook(id) {
       { title: '관리번호', key: 'owned_id' }, { title: '보관 위치', key: 'location' }, { title: '상태', render: (r) => badge(r.status) },
       { title: '대출 여부', render: (r) => badge(canBorrow(r) ? 'NORMAL' : 'DISCARDED', canBorrow(r) ? '대출 가능' : r.active_loan_id || r.loan_id || r.status === 'NORMAL' ? '대출 중' : '대출 불가') },
       ...(admin() ? [{ title: '관리', render: (r) => actions(button('수정', () => copyForm(book, r)), ...(canBorrow(r) ? [button('대출', () => loanForm(r.owned_id))] : [])) }] : [
-        { title: '신청', render: r => r.requested ? '승인 대기' : !canBorrow(r) ? '—' :
+        { title: '신청', render: r => r.requested ? '승인 대기' : restriction || (!canBorrow(r) ? '—' :
           button('대출 신청', async () => {
             await api('/api/loan-requests', 'POST', {owned_id:r.owned_id});
             await showBook(id);
             showToast('대출을 신청했습니다. 내 대출 내역에서 승인 상태를 확인하세요.');
-          }) }])
+          })) }])
     ], book.copies || [], '등록된 소장 도서가 없습니다.');
   } catch (error) { content.replaceChildren(el('p', error.message, { className: 'error-inline' })); }
 }
