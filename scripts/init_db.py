@@ -42,6 +42,16 @@ def initialize(cfg, admin_user, admin_password, seed=False):
             for command in commands.split(';'):
                 if command.strip():
                     cur.execute(command)
+            # CREATE TABLE IF NOT EXISTS leaves databases from earlier releases intact.
+            cur.execute("SHOW COLUMNS FROM member")
+            existing = {column[0] for column in cur.fetchall()}
+            for column, upper in (("max_loans", 100), ("loan_days", 365)):
+                if column not in existing:
+                    try:
+                        cur.execute(f"ALTER TABLE member ADD COLUMN {column} SMALLINT UNSIGNED NULL CHECK ({column} BETWEEN 1 AND {upper})")
+                    except pymysql.MySQLError as error:
+                        if error.args[0] != 1060:  # Concurrent initialization already added the column.
+                            raise
             for user, password in ((app_user, cfg['DB_PASSWORD']), (reader, cfg['DB_READ_PASSWORD'])):
                 cur.execute("CREATE USER IF NOT EXISTS %s@'127.0.0.1' IDENTIFIED BY %s", (user, password))
             cur.execute(f"GRANT SELECT, INSERT, UPDATE ON {database}.* TO %s@'127.0.0.1'", (app_user,))

@@ -130,3 +130,48 @@ def test_loan_request_blocked_until_overdue_copy_returned(app):
     assert apply().json['error']['code'] == 'MEMBER_INACTIVE'
     rid = reader.get('/api/loan-requests').json['items'][0]['request_id']
     assert staff.post(f'/api/loan-requests/{rid}/approve', json={}, headers=sh).json['error']['code'] == 'MEMBER_INACTIVE'
+
+
+def test_member_can_return_only_own_loan_even_while_suspended(app):
+    member, staff = app.test_client(), app.test_client()
+    mh = login(member, 'member02', 'member123!')
+    sh = login(staff, 'admin', 'admin123!')
+    assert staff.patch('/api/members/2', json={'status':'SUSPENDED'}, headers=sh).status_code == 200
+    assert member.post('/api/loans/1/return', json={'member_id':1}, headers=mh).status_code == 404
+    assert member.post('/api/loans/2/return', json={}).status_code == 403
+    result = member.post('/api/loans/2/return', json={}, headers=mh)
+    assert result.status_code == 200 and result.json['return_date'] == '2026-11-23'
+    assert member.get('/api/dashboard').json['overdue_loans'] == 0
+    assert member.post('/api/loans/2/return', json={}, headers=mh).status_code == 409
+    assert member.get('/api/session').json['user']['status'] == 'SUSPENDED'
+
+
+def test_member_loan_policy_changes_apply_at_approval(app):
+    from datetime import date, timedelta
+    staff, reader = app.test_client(), app.test_client()
+    sh = login(staff, 'admin', 'admin123!')
+    rh = login(reader, 'member01', 'member123!')
+    def edit(data):
+        return staff.patch('/api/members/1', json=data, headers=sh)
+    assert reader.patch('/api/members/1', json={'max_loans':10}, headers=rh).status_code == 403
+    initial = reader.get('/api/loans?filter=active').json['items'][0]
+    req = reader.post('/api/loan-requests', json={'owned_id':'B002'}, headers=rh)
+    assert req.status_code == 201
+    decision = f"/api/loan-requests/{req.json['request_id']}/approve"
+    assert edit({'max_loans':1,'loan_days':7}).status_code == 200
+    assert reader.post('/api/loan-requests', json={'owned_id':'B004'}, headers=rh).json['error']['code'] == 'LOAN_LIMIT'
+    assert staff.post(decision, json={}, headers=sh).json['error']['code'] == 'LOAN_LIMIT'
+    for value in [0,-3,101,'1.5',True]:
+        assert edit({'max_loans':value}).status_code == 400
+    assert edit({'loan_days':366}).status_code == 400
+    assert edit({'max_loans':'2'}).json['loan_days'] == 7
+    approved = staff.post(decision, json={}, headers=sh)
+    assert approved.status_code == 200
+    loan = approved.json
+    assert date.fromisoformat(loan['due_date'])-date.fromisoformat(loan['loan_date']) == timedelta(days=7)
+    assert reader.get('/api/session').json['settings']['max_loans'] == 2
+    loans = reader.get('/api/loans?filter=active').json['items']
+    assert next(l for l in loans if l['loan_id']==initial['loan_id'])['due_date']==initial['due_date']
+    assert edit({'max_loans':'','loan_days':None}).status_code == 200
+    effective = reader.get('/api/session').json['settings']
+    assert (effective['max_loans'],effective['loan_days']) == (3,14)

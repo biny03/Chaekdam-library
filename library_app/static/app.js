@@ -115,7 +115,7 @@ function applySession(session) {
   $('dashboard-greeting').textContent = admin() ? '오늘의 도서와 대출 현황을 확인하세요.' : `${session.user.name || session.user.login_id}님의 대출 현황을 확인하세요.`;
   const settings = session.settings || {};
   $('today-label').textContent = `기준일 ${settings.reference_date || dateInput(new Date())}`;
-  $('policy-note').textContent = `과제 운영 설정: 최대 ${settings.max_loans ?? 3}권 · 대출 기간 ${settings.loan_days ?? 14}일. 연체 중이거나 이용 정지 상태이면 새로 대출할 수 없습니다.`;
+  $('policy-note').textContent = `${admin() ? '기본 대출 기준' : '내 대출 기준'}: 최대 ${settings.max_loans ?? 3}권 · 대출 기간 ${settings.loan_days ?? 14}일. 연체 중이거나 이용 정지 상태이면 새로 대출할 수 없습니다.`;
   const integrations = session.integrations || {};
   $('book-api-status').textContent = integrations.nl_books ? '인증키 설정됨' : '인증키 설정 필요';
   $('book-api-status').className = `badge ${integrations.nl_books ? '' : 'warning'}`;
@@ -177,6 +177,7 @@ async function loanRequestRestriction() {
   const [session, stats] = await Promise.all([api('/api/session'), api('/api/dashboard')]);
   if (session.user?.status === 'SUSPENDED') return '이용 정지 · 신청 불가';
   if (Number(stats.overdue_loans) > 0) return '연체 도서 반납 후 신청 가능';
+  if (Number(stats.active_loans) >= session.settings.max_loans) return `대출 한도 ${session.settings.max_loans}권 도달`;
   return '';
 }
 let catalogRevision = 0;
@@ -215,6 +216,7 @@ async function loadMembers() {
   $('member-count').textContent = `${rows.length}명`;
   table($('members-table'), [
     { title: '회원번호', key: 'member_id' }, { title: '이름', key: 'name' }, { title: '연락처', key: 'phone' },
+    { title: '대출 기준', render: r => `${r.max_loans ?? state.session.settings.max_loans}권 · ${r.loan_days ?? state.session.settings.loan_days}일` },
     { title: '가입일', render: (r) => displayDate(r.join_date) }, { title: '상태', render: memberStatus },
     { title: '관리', render: (r) => actions(button('수정', () => memberForm(r)), ...(r.account_id || r.login_id ? [el('span', '계정 연결됨', { className: 'badge neutral' })] : [button('계정 발급', () => accountForm(r))])) }
   ], rows, '등록된 회원이 없습니다.');
@@ -251,7 +253,7 @@ async function loadLoans() {
     ...(admin() ? [{ title: '회원', render: (r) => r.member_name || r.name || r.member_id }] : []),
     { title: '대출일', render: (r) => displayDate(r.loan_date) }, { title: '반납 예정', render: (r) => displayDate(r.due_date) },
     { title: '실제 반납', render: (r) => displayDate(r.return_date) }, { title: '상태', render: loanBadge },
-    ...(admin() ? [{ title: '처리', render: (r) => r.return_date ? '—' : button('반납', () => confirmReturn(r)) }] : [])
+    { title: '처리', render: (r) => r.return_date ? '—' : button('반납', () => confirmReturn(r)) }
   ], rows, '해당하는 대출 내역이 없습니다.');
 }
 
@@ -278,6 +280,7 @@ function formDialog(title, fields, onSubmit, options = {}) {
     if (field.maxLength) input.maxLength = field.maxLength;
     if (field.minLength) input.minLength = field.minLength;
     if (field.min !== undefined) input.min = field.min;
+    if (field.max !== undefined) input.max = field.max;
     if (field.pattern) input.pattern = field.pattern;
     if (field.placeholder) input.placeholder = field.placeholder;
     if (field.readOnly) input.readOnly = true;
@@ -355,9 +358,12 @@ function copyForm(book, copy = {}) {
   }, { note: `대상 도서: ${book.title}. 관리번호는 개별 책마다 다르게 부여합니다.` });
 }
 function memberForm(member = {}) {
+  const defaults = state.session.settings;
   formDialog(member.member_id ? '회원정보 수정' : '새 회원 등록', [
     { name: 'name', label: '이름', value: member.name, required: true, maxLength: 50 },
     { name: 'phone', label: '연락처', value: member.phone, required: true, maxLength: 20, type: 'tel', placeholder: '010-0000-0000' },
+    { name: 'max_loans', label: '동시 대출 한도 (권)', type: 'number', min: 1, max: 100, value: member.max_loans, placeholder: `기본 ${defaults.max_loans}권`, help: '비워 두면 기본 한도를 적용합니다.' },
+    { name: 'loan_days', label: '대출 기간 (일)', type: 'number', min: 1, max: 365, value: member.loan_days, placeholder: `기본 ${defaults.loan_days}일`, help: '이후 대출이 확정되는 책부터 적용합니다.' },
     { name: 'status', label: '회원 상태', value: member.status || 'ACTIVE', options: [['ACTIVE', '정상'], ['SUSPENDED', '이용 정지'], ['WITHDRAWN', '탈퇴']], help: '미반납 도서가 있으면 탈퇴할 수 없습니다.' }
   ], async (payload) => {
     await api(member.member_id ? `/api/members/${member.member_id}` : '/api/members', member.member_id ? 'PATCH' : 'POST', payload);
@@ -381,7 +387,7 @@ async function loanForm(ownedId = '') {
   ], async (payload) => {
     await api('/api/loans', 'POST', { member_id: Number(payload.member_id), owned_id: payload.owned_id });
     closeDialog(); showToast('대출을 처리했습니다.'); await refreshCurrent();
-  }, { note: `회원 상태·대출 한도·연체 여부·책 상태를 확인합니다. 반납 예정일은 현재 설정(${state.session?.settings?.loan_days ?? 14}일)에 따라 자동 계산합니다.`, submitLabel: '대출 처리' });
+  }, { note: '반납 예정일은 대출일에 선택한 회원의 대출 기간을 더해 정합니다.', submitLabel: '대출 처리' });
 }
 function confirmReturn(loan) {
   const content = openDialog('반납 확인');

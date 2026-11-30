@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS member (
     phone VARCHAR(20) NOT NULL,
     join_date DATE NOT NULL,
     status VARCHAR(10) NOT NULL DEFAULT 'ACTIVE',
+    max_loans SMALLINT UNSIGNED NULL CHECK (max_loans BETWEEN 1 AND 100),
+    loan_days SMALLINT UNSIGNED NULL CHECK (loan_days BETWEEN 1 AND 365),
     PRIMARY KEY (member_id),
     CONSTRAINT ck_member_name CHECK (CHAR_LENGTH(TRIM(name)) > 0),
     CONSTRAINT ck_member_phone CHECK (CHAR_LENGTH(TRIM(phone)) > 0),

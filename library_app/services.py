@@ -233,6 +233,22 @@ def list_members(query=""):
     """, (today(), query, f"%{query}%", query))
 
 
+def _policy_override(value, label, upper):
+    if value is None or value == "":
+        return None
+    text = str(value).strip()
+    if not re.fullmatch(r"[0-9]{1,3}", text) or not 1 <= int(text) <= upper:
+        raise DomainError(f"{label}은(는) 1~{upper}의 정수로 입력해 주세요.")
+    return int(text)
+
+
+def loan_policy(member):
+    return {
+        "max_loans": member.get("max_loans") or current_app.config["MAX_LOANS"],
+        "loan_days": member.get("loan_days") or current_app.config["LOAN_DAYS"],
+    }
+
+
 def save_member(payload, member_id=None):
     with _write() as cur:
         existing = {}
@@ -243,6 +259,8 @@ def save_member(payload, member_id=None):
         name = _text(payload.get("name", existing.get("name")), "이름", 50, True)
         phone = _text(payload.get("phone", existing.get("phone")), "연락처", 20, True)
         status = _status(payload.get("status", existing.get("status", "ACTIVE")), ("ACTIVE", "SUSPENDED", "WITHDRAWN"), "회원 상태")
+        maximum = _policy_override(payload.get("max_loans", existing.get("max_loans")), "동시 대출 한도", 100)
+        days = _policy_override(payload.get("loan_days", existing.get("loan_days")), "대출 기간", 365)
         joined = _date(payload.get("join_date", existing.get("join_date", today())), "가입일", True)
         if joined > today():
             raise DomainError("가입일은 기준일보다 늦을 수 없습니다.")
@@ -251,11 +269,11 @@ def save_member(payload, member_id=None):
             if cur.fetchone():
                 raise DomainError("미반납 도서가 있는 회원은 탈퇴할 수 없습니다.", 409, "OPEN_LOAN")
         if member_id is None:
-            cur.execute("INSERT INTO member (name,phone,join_date,status) VALUES (%s,%s,%s,%s)", (name, phone, joined, status))
+            cur.execute("INSERT INTO member (name,phone,join_date,status,max_loans,loan_days) VALUES (%s,%s,%s,%s,%s,%s)", (name, phone, joined, status, maximum, days))
             member_id = cur.lastrowid
         else:
-            cur.execute("UPDATE member SET name=%s,phone=%s,join_date=%s,status=%s WHERE member_id=%s", (name, phone, joined, status, member_id))
-        return {"member_id": member_id, "name": name, "phone": phone, "join_date": joined, "status": status}
+            cur.execute("UPDATE member SET name=%s,phone=%s,join_date=%s,status=%s,max_loans=%s,loan_days=%s WHERE member_id=%s", (name, phone, joined, status, maximum, days, member_id))
+        return {"member_id": member_id, "name": name, "phone": phone, "join_date": joined, "status": status, "max_loans": maximum, "loan_days": days}
 
 
 def list_loans(member_id=None, filter="all"):
@@ -285,10 +303,6 @@ def list_loans(member_id=None, filter="all"):
 
 
 def _check_borrowable(cur, member_id, owned_id):
-    maximum = int(current_app.config.get("MAX_LOANS", 3))
-    days = int(current_app.config.get("LOAN_DAYS", 14))
-    if maximum < 1 or days < 1:
-        raise DomainError("대출 정책 설정을 확인해 주세요.", 500, "CONFIG_ERROR")
     base = today()
     # 동일 회원의 동시 요청을 직렬화하여 대출 한도 우회를 막는다.
     cur.execute("SELECT * FROM member WHERE member_id=%s FOR UPDATE", (member_id,))
@@ -299,6 +313,8 @@ def _check_borrowable(cur, member_id, owned_id):
     counts = cur.fetchone()
     if counts["overdue"]:
         raise DomainError("연체 중인 도서가 있어 대출할 수 없습니다.", 409, "MEMBER_OVERDUE")
+    policy = loan_policy(member)
+    maximum = policy["max_loans"]
     if counts["n"] >= maximum:
         raise DomainError(f"동시에 최대 {maximum}권까지 대출할 수 있습니다.", 409, "LOAN_LIMIT")
     cur.execute("SELECT * FROM owned_book WHERE owned_id=%s FOR UPDATE", (owned_id,))
@@ -309,7 +325,7 @@ def _check_borrowable(cur, member_id, owned_id):
     cur.execute("SELECT loan_id FROM loan WHERE owned_id=%s AND return_date IS NULL FOR UPDATE", (owned_id,))
     if cur.fetchone():
         raise DomainError("이미 대출 중인 책입니다.", 409, "COPY_ON_LOAN")
-    return base, days
+    return base, policy["loan_days"]
 
 
 def request_loan(member_id, owned_id):
@@ -362,18 +378,23 @@ def checkout(member_id, owned_id, *, request_id=None):
         return cur.fetchone()
 
 
-def return_loan(loan_id):
+def return_loan(loan_id, *, member_id=None):
     loan_id = _identifier(loan_id, "대출번호")
     with _write() as cur:
-        cur.execute("SELECT * FROM loan WHERE loan_id=%s", (loan_id,))
+        scope = " WHERE loan_id=%s"
+        params = (loan_id,)
+        if member_id is not None:
+            scope += " AND member_id=%s"
+            params += (_identifier(member_id, "회원번호"),)
+        cur.execute("SELECT * FROM loan" + scope, params)
         initial = _require(cur.fetchone(), "대출 내역")
         # 대출과 같은 잠금 순서(회원 -> 소장 도서 -> 대출 내역)를 따른다.
         cur.execute("SELECT member_id FROM member WHERE member_id=%s FOR UPDATE", (initial["member_id"],))
         cur.fetchone()
         cur.execute("SELECT owned_id FROM owned_book WHERE owned_id=%s FOR UPDATE", (initial["owned_id"],))
         cur.fetchone()
-        cur.execute("SELECT * FROM loan WHERE loan_id=%s FOR UPDATE", (loan_id,))
-        row = cur.fetchone()
+        cur.execute("SELECT * FROM loan" + scope + " FOR UPDATE", params)
+        row = _require(cur.fetchone(), "대출 내역")
         if row["return_date"] is not None:
             raise DomainError("이미 반납 처리한 대출입니다.", 409, "ALREADY_RETURNED")
         if today() < row["loan_date"]:

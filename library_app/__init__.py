@@ -68,7 +68,7 @@ def create_app(overrides=None):
             conn = connect()
             try:
                 with conn.cursor() as cur:
-                    cur.execute('SELECT a.account_id,a.login_id,a.role,a.member_id,m.name,m.status FROM user_account a LEFT JOIN member m ON a.member_id=m.member_id WHERE a.account_id=%s', (session['account_id'],))
+                    cur.execute('SELECT a.account_id,a.login_id,a.role,a.member_id,m.name,m.status,m.max_loans,m.loan_days FROM user_account a LEFT JOIN member m ON a.member_id=m.member_id WHERE a.account_id=%s', (session['account_id'],))
                     row = cur.fetchone()
                 if row and (row['role'] == 'ADMIN' or row['status'] != 'WITHDRAWN'):
                     g.user = row
@@ -111,7 +111,7 @@ def create_app(overrides=None):
 
     def session_info():
         return {'user': g.user, 'csrf_token': session['csrf_token'],
-                'settings': {'max_loans': app.config['MAX_LOANS'], 'loan_days': app.config['LOAN_DAYS'],
+                'settings': {**services.loan_policy(g.user or {}),
                              'reference_date': services.today().isoformat()},
                 'integrations': {'provider': app.config['LLM_PROVIDER'], 'ollama_model': app.config['OLLAMA_MODEL'], 'openai': bool(app.config['OPENAI_API_KEY']), 'nl_books': bool(app.config['NL_API_KEY'])}}
 
@@ -138,7 +138,7 @@ def create_app(overrides=None):
         conn = connect()
         try:
             with conn.cursor() as cur:
-                cur.execute('SELECT a.*,m.name,m.status FROM user_account a LEFT JOIN member m ON a.member_id=m.member_id WHERE login_id=%s', (login_id,))
+                cur.execute('SELECT a.*,m.name,m.status,m.max_loans,m.loan_days FROM user_account a LEFT JOIN member m ON a.member_id=m.member_id WHERE login_id=%s', (login_id,))
                 row = cur.fetchone()
         finally:
             conn.close()
@@ -149,7 +149,7 @@ def create_app(overrides=None):
         session.clear()
         session.update(account_id=row['account_id'], csrf_token=secrets.token_urlsafe(32))
         session.permanent = True
-        g.user = {key: row.get(key) for key in ('account_id', 'login_id', 'role', 'member_id', 'name', 'status')}
+        g.user = {key: row.get(key) for key in ('account_id', 'login_id', 'role', 'member_id', 'name', 'status', 'max_loans', 'loan_days')}
         return jsonify(session_info())
 
     @app.post('/api/logout')
@@ -256,9 +256,11 @@ def create_app(overrides=None):
         return jsonify(services.checkout(data.get('member_id'), data.get('owned_id'))), 201
 
     @app.post('/api/loans/<int:loan_id>/return')
-    @auth(admin=True)
+    @auth()
     def return_book(loan_id):
-        return jsonify(services.return_loan(loan_id))
+        if g.user['role'] == 'ADMIN':
+            return jsonify(services.return_loan(loan_id))
+        return jsonify(services.return_loan(loan_id, member_id=g.user['member_id']))
 
     @app.get('/api/external/books')
     @auth(admin=True)
